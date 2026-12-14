@@ -4,7 +4,7 @@
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![platform: Windows 10/11](https://img.shields.io/badge/platform-Windows%2010%2F11-lightgrey)
 
-An ultra-light live wallpaper for Windows. One ~30 KB executable. No installer, no runtime, no background services.
+An ultra-light live wallpaper for Windows. One small executable (about 50 KB). No installer, no runtime, no background services.
 
 Pick a video, it plays behind your desktop icons. That's it.
 
@@ -15,10 +15,15 @@ Get `LiteWall.exe` from the [latest release](https://github.com/axoleov/LiteWall
 ## Features
 
 - Any video as desktop wallpaper
+- **Playlist / folder**: pick a folder, shuffle or play in order, switch when a video ends or every 5 / 15 / 30 / 60 minutes
+- **Playback speed**: 0.25x, 0.5x, 0.75x, 1x, 1.5x, 2x
 - Scaling modes: Fill, Fit, Stretch
 - Volume control and mute
 - **Auto-mute** when another app is playing sound, auto-unmute when it stops
 - **Power saving**: pause on fullscreen app, maximized window, battery, battery saver
+- **Pause on lock screen, display off, or remote session**
+- **Pause while chosen apps run** (games, editors, recorders): pick from running apps in the tray menu
+- **Schedule**: run only during set hours (presets in the menu, custom hours in settings.ini)
 - **Performance guard**: removes the wallpaper automatically when CPU, RAM or system responsiveness degrades (Low / Medium / High sensitivity)
 - Start with Windows
 - Remembers settings in `%APPDATA%\LiteWall\settings.ini`
@@ -31,6 +36,20 @@ Get `LiteWall.exe` from the [latest release](https://github.com/axoleov/LiteWall
 
 If the performance guard removes the wallpaper, use tray > **Start wallpaper** to resume.
 
+### Settings file
+
+`%APPDATA%\LiteWall\settings.ini` holds every option. A few are only editable there:
+
+| Key | Meaning |
+|---|---|
+| `scheduleStartHour`, `scheduleEndHour` | Custom schedule, 0-23. Used when `schedule=1`. Overnight ranges work (22 to 6). |
+| `blockApps` | Semicolon-separated exe names, e.g. `game.exe;obs64.exe` |
+| `speedPercent` | Playback speed in percent, 10 to 400 |
+
+Outside the schedule the wallpaper is **stopped** (your normal wallpaper shows), not paused.
+
+Audio pitch at non-1x speed depends on what Media Foundation supports for the file.
+
 ## Supported videos
 
 Anything Windows can decode natively: **MP4 (H.264)**, WMV, AVI, MOV, MPG.
@@ -38,7 +57,7 @@ WebM, MKV, VP9, AV1 and HEVC depend on codecs installed on your PC and may fail.
 
 ## How it stays small
 
-Pure Win32 C. Video playback uses the Windows Media Foundation player (MFPlay) already on your system, so no codecs or libraries are bundled. The video window is attached behind the desktop icons using the standard `Progman`/`WorkerW` technique.
+Pure Win32 C. Icon, version info and manifest are embedded resources. Video playback uses the Windows Media Foundation player (MFPlay) already on your system, so no codecs or libraries are bundled. The video window is attached behind the desktop icons using the standard `Progman`/`WorkerW` technique.
 
 ## Build
 
@@ -60,6 +79,8 @@ GitHub Actions builds `LiteWall.exe` on every push. Pushing a tag like `v1.0.0` 
 ## Known limitations
 
 - Primary monitor only.
+- Playlist scans the chosen folder only (no subfolders) when you pick it or start the app.
+- "Pause while apps run" checks whether the process is running, not whether its window is focused.
 - Performance guard measures system CPU, RAM and stalls. It does not read game FPS or GPU load.
 - The exe is unsigned, so Windows SmartScreen or antivirus may warn. Verify the SHA-256 checksum on the release page, or build it yourself.
 - Not compatible with Windows N editions without the Media Feature Pack.
@@ -68,7 +89,6 @@ GitHub Actions builds `LiteWall.exe` on every push. Pushing a tag like `v1.0.0` 
 ## Roadmap
 
 - Multi-monitor support
-- Playlist / shuffle
 - Installer with uninstall
 - Scaling improvements
 - GPU load in performance guard

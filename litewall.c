@@ -1,4 +1,4 @@
-// LiteWall - tiny live wallpaper for Windows 10/11. Pure Win32 + Media Foundation (MFPlay).
+// LiteWall 1.1.0 - tiny live wallpaper for Windows 10/11. Pure Win32 + Media Foundation (MFPlay).
 #define UNICODE
 #define _UNICODE
 #define WINVER 0x0601
@@ -6,7 +6,10 @@
 #define COBJMACROS
 #include <windows.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <commdlg.h>
+#include <tlhelp32.h>
+#include <wtsapi32.h>
 #include <mfapi.h>
 #include <mfplay.h>
 #include <evr.h>
@@ -18,42 +21,73 @@
 #define WM_TRAY (WM_APP + 1)
 #define WM_MFP  (WM_APP + 2)
 #define APPNAME L"LiteWall"
+#define MAXAPPS 20
 
 enum {
     ID_OPEN = 1, ID_PAUSE, ID_MUTE, ID_STOP, ID_AUTO, ID_EXIT, ID_START, ID_AMUTE,
+    ID_FOLDER, ID_NEXT, ID_SHUF,
     ID_VOL0 = 10,   // 10..14 => 0,25,50,75,100
     ID_FIT0 = 20,   // 20..22 => fill, fit, stretch
-    ID_PFULL = 30, ID_PMAX, ID_PBATT, ID_PSAVER,
-    ID_G0 = 40      // 40..43 => guard off/low/medium/high
+    ID_PFULL = 30, ID_PMAX, ID_PBATT, ID_PSAVER, ID_PLOCK, ID_PDISP, ID_PREMOTE,
+    ID_G0 = 40,     // 40..43 => guard off/low/medium/high
+    ID_PLI0 = 50,   // 50..54 => change video: on end / 5 / 15 / 30 / 60 min
+    ID_SPD0 = 60,   // 60..65 => speed
+    ID_SCH0 = 70,   // 70..73 => schedule off + 3 presets
+    ID_APPADD0 = 100, // 100..123
+    ID_APPDEL0 = 130  // 130..149
 };
 
 typedef struct {
-    WCHAR path[MAX_PATH];
+    WCHAR path[MAX_PATH], folder[MAX_PATH];
     int   volume, mute, fit, autostart;
-    int   pFull, pMax, pBatt, pSaver;
+    int   pFull, pMax, pBatt, pSaver, pLock, pDisp, pRemote;
     int   autoMute, guard;
+    int   plMode, shuffle, plInt;
+    int   speed;                      // percent
+    int   sched, schedStart, schedEnd;
+    int   nApps;
+    WCHAR apps[MAXAPPS][64];
 } Cfg;
 
 static Cfg   cfg;
-static WCHAR iniPath[MAX_PATH];
+static WCHAR iniPath[MAX_PATH], cur[MAX_PATH];
 static HWND  hMain, hWall;
 static HICON hIcon;
 static BOOL  attached, ready, manualPause, errShown, autoMuted, skipGap;
+static BOOL  sessLocked, dispOff, appBlocked, schedOff;
 static UINT  WM_TASKBAR;
 static IMFPMediaPlayer *player;
 static int   vidW, vidH;
+static ULONGLONG gStart, plNextAt;
+static const int speeds[] = {25, 50, 75, 100, 150, 200};
+static const int plInts[] = {0, 5, 15, 30, 60};
+static const int presets[3][2] = {{18, 6}, {6, 18}, {22, 6}};
+
+static const GUID G_DISP_STATE = {0x6fe69556,0x704a,0x47a0,{0x8f,0x24,0xc2,0x8d,0x93,0x6f,0xda,0x47}};
+
+static DWORD rs;
+static DWORD Rnd(void) { if (!rs) rs = GetTickCount() | 1; rs ^= rs << 13; rs ^= rs >> 17; rs ^= rs << 5; return rs; }
+
+static void Balloon(const WCHAR *title, const WCHAR *text) {
+    NOTIFYICONDATAW n = { sizeof(n) };
+    n.hWnd = hMain; n.uID = 1; n.uFlags = NIF_INFO; n.dwInfoFlags = NIIF_INFO;
+    lstrcpynW(n.szInfoTitle, title, 64);
+    lstrcpynW(n.szInfo, text, 256);
+    Shell_NotifyIconW(NIM_MODIFY, &n);
+}
 
 /* ---------- settings ---------- */
 static int  GI(const WCHAR *k, int d) { return GetPrivateProfileIntW(L"s", k, d, iniPath); }
 static void SI(const WCHAR *k, int v) { WCHAR b[16]; wsprintfW(b, L"%d", v); WritePrivateProfileStringW(L"s", k, b, iniPath); }
 
 static void LoadCfg(void) {
-    WCHAR dir[MAX_PATH];
+    WCHAR dir[MAX_PATH], buf[1400];
     GetEnvironmentVariableW(L"APPDATA", dir, MAX_PATH);
     lstrcatW(dir, L"\\" APPNAME);
     CreateDirectoryW(dir, NULL);
     wsprintfW(iniPath, L"%s\\settings.ini", dir);
     GetPrivateProfileStringW(L"s", L"path", L"", cfg.path, MAX_PATH, iniPath);
+    GetPrivateProfileStringW(L"s", L"folder", L"", cfg.folder, MAX_PATH, iniPath);
     cfg.volume    = GI(L"volume", 50);
     cfg.mute      = GI(L"mute", 0);
     cfg.fit       = GI(L"fit", 0);
@@ -62,16 +96,46 @@ static void LoadCfg(void) {
     cfg.pMax      = GI(L"pauseMaximized", 0);
     cfg.pBatt     = GI(L"pauseBattery", 1);
     cfg.pSaver    = GI(L"pauseBatterySaver", 1);
+    cfg.pLock     = GI(L"pauseLock", 1);
+    cfg.pDisp     = GI(L"pauseDisplayOff", 1);
+    cfg.pRemote   = GI(L"pauseRemote", 1);
     cfg.autoMute  = GI(L"autoMute", 1);
     cfg.guard     = GI(L"guard", 2);
+    cfg.plMode    = GI(L"playlist", 0);
+    cfg.shuffle   = GI(L"shuffle", 1);
+    cfg.plInt     = GI(L"changeEveryMin", 0);
+    cfg.speed     = GI(L"speedPercent", 100);
+    cfg.sched      = GI(L"schedule", 0);
+    cfg.schedStart = GI(L"scheduleStartHour", 18);
+    cfg.schedEnd   = GI(L"scheduleEndHour", 6);
+    if (cfg.speed < 10 || cfg.speed > 400) cfg.speed = 100;
+    GetPrivateProfileStringW(L"s", L"blockApps", L"", buf, 1400, iniPath);
+    cfg.nApps = 0;
+    for (WCHAR *p = buf; *p && cfg.nApps < MAXAPPS; ) {
+        WCHAR *e = p; while (*e && *e != L';') e++;
+        WCHAR sv = *e; *e = 0;
+        if (*p) { lstrcpynW(cfg.apps[cfg.nApps], p, 64); cfg.nApps++; }
+        if (!sv) break;
+        p = e + 1;
+    }
 }
 static void SaveCfg(void) {
+    WCHAR buf[1400] = L"";
     WritePrivateProfileStringW(L"s", L"path", cfg.path, iniPath);
+    WritePrivateProfileStringW(L"s", L"folder", cfg.folder, iniPath);
     SI(L"volume", cfg.volume);   SI(L"mute", cfg.mute);   SI(L"fit", cfg.fit);
     SI(L"autostart", cfg.autostart);
     SI(L"pauseFullscreen", cfg.pFull);  SI(L"pauseMaximized", cfg.pMax);
     SI(L"pauseBattery", cfg.pBatt);     SI(L"pauseBatterySaver", cfg.pSaver);
+    SI(L"pauseLock", cfg.pLock);        SI(L"pauseDisplayOff", cfg.pDisp);
+    SI(L"pauseRemote", cfg.pRemote);
     SI(L"autoMute", cfg.autoMute);      SI(L"guard", cfg.guard);
+    SI(L"playlist", cfg.plMode);        SI(L"shuffle", cfg.shuffle);
+    SI(L"changeEveryMin", cfg.plInt);   SI(L"speedPercent", cfg.speed);
+    SI(L"schedule", cfg.sched);
+    SI(L"scheduleStartHour", cfg.schedStart); SI(L"scheduleEndHour", cfg.schedEnd);
+    for (int i = 0; i < cfg.nApps; i++) { if (i) lstrcatW(buf, L";"); lstrcatW(buf, cfg.apps[i]); }
+    WritePrivateProfileStringW(L"s", L"blockApps", buf, iniPath);
 }
 static void SetAutostart(BOOL on) {
     HKEY k;
@@ -102,11 +166,64 @@ static void STDMETHODCALLTYPE CB_Event(IMFPMediaPlayerCallback *t, MFP_EVENT_HEA
 static IMFPMediaPlayerCallbackVtbl cbVtbl = { CB_QI, CB_AddRef, CB_Release, CB_Event };
 static CB cbObj = { &cbVtbl };
 
+/* ---------- playlist ---------- */
+static WCHAR **plist;
+static int plN, plIdx = -1;
+static BOOL IsVid(const WCHAR *n) {
+    static const WCHAR *ex[] = {L".mp4", L".m4v", L".mov", L".wmv", L".avi", L".mpg", L".mpeg"};
+    const WCHAR *d = NULL;
+    for (const WCHAR *p = n; *p; p++) if (*p == L'.') d = p;
+    if (!d) return FALSE;
+    for (int i = 0; i < 7; i++) if (!lstrcmpiW(d, ex[i])) return TRUE;
+    return FALSE;
+}
+static void PlFree(void) {
+    for (int i = 0; i < plN; i++) HeapFree(GetProcessHeap(), 0, plist[i]);
+    if (plist) HeapFree(GetProcessHeap(), 0, plist);
+    plist = NULL; plN = 0; plIdx = -1;
+}
+static int PlScan(void) {
+    PlFree();
+    if (!cfg.folder[0]) return 0;
+    WCHAR pat[MAX_PATH + 8];
+    wsprintfW(pat, L"%s\\*", cfg.folder);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    int cap = 0;
+    do {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !IsVid(fd.cFileName)) continue;
+        if (plN >= cap) {
+            cap = cap ? cap * 2 : 32;
+            plist = plist ? HeapReAlloc(GetProcessHeap(), 0, plist, cap * sizeof(WCHAR *))
+                          : HeapAlloc(GetProcessHeap(), 0, cap * sizeof(WCHAR *));
+            if (!plist) { plN = 0; break; }
+        }
+        int n = lstrlenW(cfg.folder) + lstrlenW(fd.cFileName) + 2;
+        WCHAR *s = HeapAlloc(GetProcessHeap(), 0, n * sizeof(WCHAR));
+        if (!s) break;
+        wsprintfW(s, L"%s\\%s", cfg.folder, fd.cFileName);
+        plist[plN++] = s;
+    } while (FindNextFileW(h, &fd) && plN < 2000);
+    FindClose(h);
+    return plN;
+}
+static void PlInit(void) {
+    if (PlScan() > 0) {
+        plIdx = cfg.shuffle ? (int)(Rnd() % plN) : 0;
+        lstrcpynW(cur, plist[plIdx], MAX_PATH);
+    } else cur[0] = 0;
+}
+static BOOL HaveSource(void) { return cfg.plMode ? plN > 0 : cfg.path[0] != 0; }
+
 /* ---------- player ---------- */
 static void ApplyAudio(void) {
     if (!player) return;
     IMFPMediaPlayer_SetMute(player, cfg.mute || autoMuted);
     IMFPMediaPlayer_SetVolume(player, cfg.volume / 100.0f);
+}
+static void ApplySpeed(void) {
+    if (player) IMFPMediaPlayer_SetRate(player, cfg.speed / 100.0f);
 }
 static void Layout(void) {
     if (!hWall) return;
@@ -133,6 +250,7 @@ static void Layout(void) {
 static void CloseVideo(void) {
     ready = FALSE; autoMuted = FALSE;
     if (player) { IMFPMediaPlayer_Shutdown(player); IMFPMediaPlayer_Release(player); player = NULL; }
+    MSG m; while (PeekMessageW(&m, hMain, WM_MFP, WM_MFP, PM_REMOVE)) {}   // drop stale events
     if (hWall && IsWindow(hWall)) ShowWindow(hWall, SW_HIDE);
 }
 static void Fail(const WCHAR *why, HRESULT hr) {
@@ -140,8 +258,16 @@ static void Fail(const WCHAR *why, HRESULT hr) {
     errShown = TRUE;
     WCHAR msg[700];
     wsprintfW(msg, L"%s\n\nFile: %s\nError: 0x%08X\n\n"
-              L"Tip: use H.264 mp4. HEVC/VP9/AV1/mkv/webm need extra codecs.", why, cfg.path, (unsigned)hr);
+              L"Tip: use H.264 mp4. HEVC/VP9/AV1/mkv/webm need extra codecs.", why, cur, (unsigned)hr);
     MessageBoxW(NULL, msg, APPNAME, MB_ICONERROR);
+}
+
+/* ---------- schedule ---------- */
+static BOOL InSchedule(void) {
+    SYSTEMTIME t; GetLocalTime(&t);
+    int h = t.wHour, s = cfg.schedStart, e = cfg.schedEnd;
+    if (s == e) return TRUE;
+    return s < e ? (h >= s && h < e) : (h >= s || h < e);
 }
 
 /* ---------- auto-mute: other app plays sound ---------- */
@@ -216,13 +342,11 @@ static int gCpuN, gMemN, gIdx;
 static void GuardReset(void) { gLast = 0; gK = 0; gCpuN = gMemN = 0; }
 static ULONGLONG FT(FILETIME f) { return ((ULONGLONG)f.dwHighDateTime << 32) | f.dwLowDateTime; }
 static void Trip(const WCHAR *why) {
+    WCHAR b[256];
     CloseVideo();
     GuardReset();
-    NOTIFYICONDATAW n = { sizeof(n) };
-    n.hWnd = hMain; n.uID = 1; n.uFlags = NIF_INFO; n.dwInfoFlags = NIIF_WARNING;
-    lstrcpyW(n.szInfoTitle, APPNAME L" stopped");
-    wsprintfW(n.szInfo, L"%s. Wallpaper removed to free resources. Tray > Start wallpaper to resume.", why);
-    Shell_NotifyIconW(NIM_MODIFY, &n);
+    wsprintfW(b, L"%s. Wallpaper removed to free resources. Tray > Start wallpaper to resume.", why);
+    Balloon(APPNAME L" stopped", b);
 }
 static void GuardTick(void) {
     int g = cfg.guard;
@@ -254,14 +378,37 @@ static void GuardTick(void) {
     if (gCpuN >= need[g]) { Trip(L"CPU usage stayed very high"); return; }
     if (gMemN >= need[g]) { Trip(L"RAM almost full"); return; }
 }
-static void StartVideo(void) {
+
+/* ---------- start / next ---------- */
+static void StartVideo(BOOL notify) {
     CloseVideo();
     GuardReset(); gGrace = GetTickCount64() + 30000; gStrike[0] = gStrike[1] = gStrike[2] = 0;
-    errShown = FALSE;
-    if (!hWall || !cfg.path[0]) return;
-    if (GetFileAttributesW(cfg.path) == INVALID_FILE_ATTRIBUTES) { Fail(L"File not found.", 0x80070002); return; }
-    HRESULT hr = MFPCreateMediaPlayer(cfg.path, !manualPause, 0, (IMFPMediaPlayerCallback *)&cbObj, hWall, &player);
-    if (FAILED(hr)) { player = NULL; Fail(L"Cannot create player.", hr); }
+    errShown = FALSE; plNextAt = 0;
+    if (!cfg.plMode) lstrcpynW(cur, cfg.path, MAX_PATH);
+    if (!hWall || !cur[0]) return;
+    if (cfg.sched && !InSchedule()) {
+        schedOff = TRUE;
+        if (notify) {
+            WCHAR b[128];
+            wsprintfW(b, L"Outside schedule. Wallpaper starts at %02d:00.", cfg.schedStart);
+            Balloon(APPNAME, b);
+        }
+        return;
+    }
+    schedOff = FALSE;
+    if (GetFileAttributesW(cur) == INVALID_FILE_ATTRIBUTES) { Fail(L"File not found.", 0x80070002); return; }
+    HRESULT hr = MFPCreateMediaPlayer(cur, !manualPause, 0, (IMFPMediaPlayerCallback *)&cbObj, hWall, &player);
+    if (FAILED(hr)) { player = NULL; Fail(L"Cannot create player.", hr); return; }
+    gStart = GetTickCount64();
+    if (cfg.plMode && plN > 1 && cfg.plInt > 0) plNextAt = gStart + (ULONGLONG)cfg.plInt * 60000;
+}
+static void PlNext(void) {
+    if (!cfg.plMode || plN < 1) return;
+    if (plN == 1) plIdx = 0;
+    else if (cfg.shuffle) { int n; do n = (int)(Rnd() % plN); while (n == plIdx); plIdx = n; }
+    else plIdx = (plIdx + 1) % plN;
+    lstrcpynW(cur, plist[plIdx], MAX_PATH);
+    StartVideo(FALSE);
 }
 
 /* ---------- WorkerW attach ---------- */
@@ -313,7 +460,7 @@ static BOOL TryAttach(void) {
     SetWindowLongPtrW(hWall, GWL_STYLE, (st & ~(WS_POPUP | WS_VISIBLE)) | WS_CHILD | WS_CLIPCHILDREN);
     attached = TRUE;
     Layout();
-    if (cfg.path[0] && !player) StartVideo();
+    if (HaveSource() && !player && !schedOff) StartVideo(FALSE);
     return TRUE;
 }
 static void ResetWall(void) {          // explorer restarted
@@ -322,7 +469,7 @@ static void ResetWall(void) {          // explorer restarted
     hWall = NULL; attached = FALSE;
 }
 
-/* ---------- power saving ---------- */
+/* ---------- pause rules ---------- */
 static BOOL IsShellWnd(HWND w) {
     WCHAR c[64];
     if (w == hMain) return TRUE;
@@ -331,7 +478,25 @@ static BOOL IsShellWnd(HWND w) {
            !lstrcmpW(c, L"Shell_TrayWnd") || !lstrcmpW(c, L"SHELLDLL_DefView") ||
            !lstrcmpW(c, L"#32768");
 }
+static void CheckApps(void) {
+    appBlocked = FALSE;
+    if (!cfg.nApps) return;
+    HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (s == INVALID_HANDLE_VALUE) return;
+    PROCESSENTRY32W pe = { sizeof(pe) };
+    if (Process32FirstW(s, &pe)) {
+        do {
+            for (int i = 0; i < cfg.nApps; i++)
+                if (!lstrcmpiW(pe.szExeFile, cfg.apps[i])) { appBlocked = TRUE; break; }
+        } while (!appBlocked && Process32NextW(s, &pe));
+    }
+    CloseHandle(s);
+}
 static BOOL ShouldPause(void) {
+    if (appBlocked) return TRUE;
+    if (cfg.pLock && sessLocked) return TRUE;
+    if (cfg.pDisp && dispOff) return TRUE;
+    if (cfg.pRemote && GetSystemMetrics(SM_REMOTESESSION)) return TRUE;
     SYSTEM_POWER_STATUS s;
     if (GetSystemPowerStatus(&s)) {
         if (cfg.pBatt  && s.ACLineStatus == 0) return TRUE;
@@ -354,15 +519,27 @@ static BOOL ShouldPause(void) {
     return FALSE;
 }
 static void Tick(void) {
+    static int appN;
     if (hWall && !IsWindow(hWall)) ResetWall();
     if (!attached) { TryAttach(); return; }
+
+    if (cfg.sched) {                                   // schedule: stop outside window, start inside
+        BOOL in = InSchedule();
+        if (!in && player) { CloseVideo(); schedOff = TRUE; }
+        else if (in && schedOff && HaveSource()) StartVideo(FALSE);
+    }
+    if (++appN >= 3) { appN = 0; CheckApps(); }
+
     if (!player || !ready) { GuardReset(); return; }
     MFP_MEDIAPLAYER_STATE st;
     if (FAILED(IMFPMediaPlayer_GetState(player, &st))) return;
     BOOL want = !manualPause && !ShouldPause();
     if (!want && st == MFP_MEDIAPLAYER_STATE_PLAYING) IMFPMediaPlayer_Pause(player);
     else if (want && st == MFP_MEDIAPLAYER_STATE_PAUSED) IMFPMediaPlayer_Play(player);
-    if (want && st == MFP_MEDIAPLAYER_STATE_PLAYING) GuardTick(); else GuardReset();
+    if (want && st == MFP_MEDIAPLAYER_STATE_PLAYING) {
+        if (plNextAt && GetTickCount64() >= plNextAt) { PlNext(); return; }
+        GuardTick();
+    } else GuardReset();
 }
 static void OnMfp(int type, HRESULT hr) {
     if (!player) return;
@@ -375,9 +552,12 @@ static void OnMfp(int type, HRESULT hr) {
         if (SUCCEEDED(IMFPMediaPlayer_GetNativeVideoSize(player, &sz, &ar))) { vidW = sz.cx; vidH = sz.cy; }
         ready = TRUE;
         ApplyAudio();
+        ApplySpeed();
         Layout();
         if (manualPause) IMFPMediaPlayer_Pause(player);
     } else if (type == MFP_EVENT_TYPE_PLAYBACK_ENDED) {
+        if (GetTickCount64() - gStart < 1500) return;
+        if (cfg.plMode && plN > 1 && cfg.plInt == 0) { PlNext(); return; }
         PROPVARIANT v; v.vt = VT_I8; v.hVal.QuadPart = 0;
         IMFPMediaPlayer_SetPosition(player, &MFP_POSITIONTYPE_100NS, &v);
         IMFPMediaPlayer_Play(player);
@@ -385,24 +565,6 @@ static void OnMfp(int type, HRESULT hr) {
 }
 
 /* ---------- tray ---------- */
-static HICON MakeIcon(void) {
-    HDC dc = GetDC(NULL), mem = CreateCompatibleDC(dc);
-    HBITMAP col = CreateCompatibleBitmap(dc, 16, 16);
-    HBITMAP msk = CreateBitmap(16, 16, 1, 1, NULL);
-    HGDIOBJ old = SelectObject(mem, col);
-    HBRUSH bg = CreateSolidBrush(RGB(30, 120, 220)), fg = CreateSolidBrush(RGB(255, 255, 255));
-    RECT r = {0, 0, 16, 16};
-    FillRect(mem, &r, bg);
-    SelectObject(mem, fg); SelectObject(mem, GetStockObject(NULL_PEN));
-    POINT t[3] = {{5, 3}, {5, 13}, {13, 8}};
-    Polygon(mem, t, 3);
-    SelectObject(mem, old);
-    ICONINFO ii = { TRUE, 0, 0, msk, col };
-    HICON ic = CreateIconIndirect(&ii);
-    DeleteObject(bg); DeleteObject(fg); DeleteObject(col); DeleteObject(msk);
-    DeleteDC(mem); ReleaseDC(NULL, dc);
-    return ic;
-}
 static void TrayAdd(void) {
     NOTIFYICONDATAW n = { sizeof(n) };
     n.hWnd = hMain; n.uID = 1; n.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
@@ -414,30 +576,102 @@ static void TrayDel(void) {
     NOTIFYICONDATAW n = { sizeof(n) }; n.hWnd = hMain; n.uID = 1;
     Shell_NotifyIconW(NIM_DELETE, &n);
 }
+
+static WCHAR pick[24][64];
+static int nPick;
+static BOOL CALLBACK PickEnum(HWND w, LPARAM lp) {
+    (void)lp;
+    if (nPick >= 24 || !IsWindowVisible(w) || GetWindow(w, GW_OWNER) ||
+        (GetWindowLongW(w, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) || GetWindowTextLengthW(w) == 0) return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(w, &pid);
+    if (pid == GetCurrentProcessId()) return TRUE;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return TRUE;
+    WCHAR full[MAX_PATH]; DWORD n = MAX_PATH;
+    if (QueryFullProcessImageNameW(h, 0, full, &n)) {
+        const WCHAR *b = full;
+        for (const WCHAR *p = full; *p; p++) if (*p == L'\\') b = p + 1;
+        static const WCHAR *skip[] = {L"explorer.exe", L"ApplicationFrameHost.exe", L"TextInputHost.exe", L"SearchHost.exe"};
+        BOOL ok = TRUE;
+        for (int i = 0; i < 4; i++) if (!lstrcmpiW(b, skip[i])) ok = FALSE;
+        for (int i = 0; i < cfg.nApps && ok; i++) if (!lstrcmpiW(b, cfg.apps[i])) ok = FALSE;
+        for (int i = 0; i < nPick && ok; i++) if (!lstrcmpiW(b, pick[i])) ok = FALSE;
+        if (ok) lstrcpynW(pick[nPick++], b, 64);
+    }
+    CloseHandle(h);
+    return TRUE;
+}
 #define CK(b) ((b) ? MF_CHECKED : 0)
 static void ShowMenu(void) {
-    HMENU m = CreatePopupMenu(), v = CreatePopupMenu(), f = CreatePopupMenu(), p = CreatePopupMenu(), g = CreatePopupMenu();
+    HMENU m = CreatePopupMenu(), vol = CreatePopupMenu(), fit = CreatePopupMenu(), pw = CreatePopupMenu();
+    HMENU gd = CreatePopupMenu(), pl = CreatePopupMenu(), pli = CreatePopupMenu(), sp = CreatePopupMenu();
+    HMENU sc = CreatePopupMenu(), ap = CreatePopupMenu(), apAdd = CreatePopupMenu(), apDel = CreatePopupMenu();
     static const int vols[] = {0, 25, 50, 75, 100};
     static const WCHAR *vn[] = {L"0%", L"25%", L"50%", L"75%", L"100%"};
     static const WCHAR *fn[] = {L"Fill (crop)", L"Fit (bars)", L"Stretch"};
-    for (int i = 0; i < 5; i++) AppendMenuW(v, MF_STRING | CK(cfg.volume == vols[i]), ID_VOL0 + i, vn[i]);
-    for (int i = 0; i < 3; i++) AppendMenuW(f, MF_STRING | CK(cfg.fit == i), ID_FIT0 + i, fn[i]);
-    AppendMenuW(p, MF_STRING | CK(cfg.pFull),  ID_PFULL,  L"Pause on fullscreen app");
-    AppendMenuW(p, MF_STRING | CK(cfg.pMax),   ID_PMAX,   L"Pause on maximized window");
-    AppendMenuW(p, MF_STRING | CK(cfg.pBatt),  ID_PBATT,  L"Pause on battery");
-    AppendMenuW(p, MF_STRING | CK(cfg.pSaver), ID_PSAVER, L"Pause in battery saver");
-
     static const WCHAR *gn[] = {L"Off", L"Low sensitivity", L"Medium", L"High sensitivity"};
-    for (int i = 0; i < 4; i++) AppendMenuW(g, MF_STRING | CK(cfg.guard == i), ID_G0 + i, gn[i]);
-    if (!player && cfg.path[0]) AppendMenuW(m, MF_STRING, ID_START, L"Start wallpaper");
+    static const WCHAR *pn[] = {L"When video ends", L"Every 5 minutes", L"Every 15 minutes", L"Every 30 minutes", L"Every hour"};
+    static const WCHAR *sn[] = {L"0.25x", L"0.5x", L"0.75x", L"Normal (1x)", L"1.5x", L"2x"};
+    static const WCHAR *schn[] = {L"Always on", L"Only 6 PM - 6 AM", L"Only 6 AM - 6 PM", L"Only 10 PM - 6 AM"};
+
+    for (int i = 0; i < 5; i++) AppendMenuW(vol, MF_STRING | CK(cfg.volume == vols[i]), ID_VOL0 + i, vn[i]);
+    for (int i = 0; i < 3; i++) AppendMenuW(fit, MF_STRING | CK(cfg.fit == i), ID_FIT0 + i, fn[i]);
+    for (int i = 0; i < 4; i++) AppendMenuW(gd, MF_STRING | CK(cfg.guard == i), ID_G0 + i, gn[i]);
+    for (int i = 0; i < 5; i++) AppendMenuW(pli, MF_STRING | CK(cfg.plInt == plInts[i]), ID_PLI0 + i, pn[i]);
+    for (int i = 0; i < 6; i++) AppendMenuW(sp, MF_STRING | CK(cfg.speed == speeds[i]), ID_SPD0 + i, sn[i]);
+
+    AppendMenuW(pl, MF_STRING, ID_FOLDER, L"Choose folder...");
+    AppendMenuW(pl, MF_STRING | (cfg.plMode && plN > 1 ? 0 : MF_GRAYED), ID_NEXT, L"Next video");
+    AppendMenuW(pl, MF_STRING | CK(cfg.shuffle), ID_SHUF, L"Shuffle");
+    AppendMenuW(pl, MF_POPUP, (UINT_PTR)pli, L"Change video");
+
+    AppendMenuW(pw, MF_STRING | CK(cfg.pFull),  ID_PFULL,  L"Pause on fullscreen app");
+    AppendMenuW(pw, MF_STRING | CK(cfg.pMax),   ID_PMAX,   L"Pause on maximized window");
+    AppendMenuW(pw, MF_STRING | CK(cfg.pBatt),  ID_PBATT,  L"Pause on battery");
+    AppendMenuW(pw, MF_STRING | CK(cfg.pSaver), ID_PSAVER, L"Pause in battery saver");
+    AppendMenuW(pw, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(pw, MF_STRING | CK(cfg.pLock),   ID_PLOCK,   L"Pause when PC is locked");
+    AppendMenuW(pw, MF_STRING | CK(cfg.pDisp),   ID_PDISP,   L"Pause when display is off");
+    AppendMenuW(pw, MF_STRING | CK(cfg.pRemote), ID_PREMOTE, L"Pause in remote session");
+
+    nPick = 0;
+    EnumWindows(PickEnum, 0);
+    for (int i = 0; i < nPick; i++) AppendMenuW(apAdd, MF_STRING, ID_APPADD0 + i, pick[i]);
+    if (!nPick) AppendMenuW(apAdd, MF_STRING | MF_GRAYED, 0, L"(no other apps open)");
+    for (int i = 0; i < cfg.nApps; i++) AppendMenuW(apDel, MF_STRING, ID_APPDEL0 + i, cfg.apps[i]);
+    if (!cfg.nApps) AppendMenuW(apDel, MF_STRING | MF_GRAYED, 0, L"(list is empty)");
+    AppendMenuW(ap, MF_STRING | MF_GRAYED, 0, L"Pause while these apps run:");
+    AppendMenuW(ap, MF_POPUP, (UINT_PTR)apAdd, L"Add running app");
+    AppendMenuW(ap, MF_POPUP, (UINT_PTR)apDel, L"Remove from list");
+
+    BOOL custom = cfg.sched;
+    for (int i = 0; i < 3; i++) {
+        BOOL on = cfg.sched && cfg.schedStart == presets[i][0] && cfg.schedEnd == presets[i][1];
+        if (on) custom = FALSE;
+        AppendMenuW(sc, MF_STRING | CK(on), ID_SCH0 + 1 + i, schn[1 + i]);
+    }
+    AppendMenuW(sc, MF_STRING | CK(!cfg.sched), ID_SCH0, schn[0]);
+    if (custom) {
+        WCHAR t[96];
+        wsprintfW(t, L"Custom %02d:00 - %02d:00 (edit settings.ini)", cfg.schedStart, cfg.schedEnd);
+        AppendMenuW(sc, MF_STRING | MF_CHECKED | MF_GRAYED, 0, t);
+    }
+
+    if (!player && HaveSource()) AppendMenuW(m, MF_STRING, ID_START, L"Start wallpaper");
     AppendMenuW(m, MF_STRING, ID_OPEN, L"Choose video...");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)pl, L"Playlist / folder");
     AppendMenuW(m, MF_STRING | CK(manualPause), ID_PAUSE, L"Pause");
     AppendMenuW(m, MF_STRING | CK(cfg.mute), ID_MUTE, L"Mute");
     AppendMenuW(m, MF_STRING | CK(cfg.autoMute), ID_AMUTE, L"Mute when other sound plays");
-    AppendMenuW(m, MF_POPUP, (UINT_PTR)v, L"Volume");
-    AppendMenuW(m, MF_POPUP, (UINT_PTR)f, L"Scaling");
-    AppendMenuW(m, MF_POPUP, (UINT_PTR)p, L"Power saving");
-    AppendMenuW(m, MF_POPUP, (UINT_PTR)g, L"Remove wallpaper on lag");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)vol, L"Volume");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)sp, L"Playback speed");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)fit, L"Scaling");
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)pw, L"Power saving");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)ap, L"Pause when apps run");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)sc, L"Schedule");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)gd, L"Remove wallpaper on lag");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING | CK(cfg.autostart), ID_AUTO, L"Start with Windows");
     AppendMenuW(m, MF_STRING, ID_STOP, L"Remove wallpaper");
@@ -449,6 +683,11 @@ static void ShowMenu(void) {
     PostMessageW(hMain, WM_NULL, 0, 0);
     DestroyMenu(m);
 }
+static void BeginSource(void) {
+    manualPause = FALSE;
+    SaveCfg();
+    if (!attached) TryAttach(); else StartVideo(TRUE);
+}
 static void ChooseVideo(void) {
     WCHAR f[MAX_PATH] = L"";
     OPENFILENAMEW o = { sizeof(o) };
@@ -457,10 +696,34 @@ static void ChooseVideo(void) {
     o.lpstrTitle = L"Choose wallpaper video";
     o.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if (GetOpenFileNameW(&o)) {
-        lstrcpyW(cfg.path, f); SaveCfg();
-        manualPause = FALSE;
-        if (!attached) TryAttach(); else StartVideo();
+        lstrcpyW(cfg.path, f);
+        cfg.plMode = 0;
+        BeginSource();
     }
+}
+static void ChooseFolder(void) {
+    BROWSEINFOW bi = {0};
+    bi.hwndOwner = NULL;
+    bi.lpszTitle = L"Choose a folder with videos";
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
+    if (!pidl) return;
+    WCHAR p[MAX_PATH];
+    BOOL ok = SHGetPathFromIDListW(pidl, p);
+    CoTaskMemFree(pidl);
+    if (!ok) return;
+    WCHAR old[MAX_PATH]; lstrcpyW(old, cfg.folder);
+    BOOL oldMode = cfg.plMode;
+    lstrcpyW(cfg.folder, p);
+    cfg.plMode = 1;
+    PlInit();
+    if (plN == 0) {
+        MessageBoxW(NULL, L"No supported videos found in that folder.\n(mp4, m4v, mov, wmv, avi, mpg, mpeg)", APPNAME, MB_ICONINFORMATION);
+        lstrcpyW(cfg.folder, old); cfg.plMode = oldMode;
+        if (cfg.plMode) PlInit();
+        return;
+    }
+    BeginSource();
 }
 static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (WM_TASKBAR && m == WM_TASKBAR) { TrayAdd(); ResetWall(); return 0; }
@@ -474,35 +737,82 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (w == 1) Tick(); else if (w == 3) AudioTick();
         return 0;
     case WM_POWERBROADCAST:
-        skipGap = TRUE; GuardReset();
+        if (w == PBT_POWERSETTINGCHANGE) {
+            POWERBROADCAST_SETTING *ps = (POWERBROADCAST_SETTING *)l;
+            if (ps && IsEqualGUID(&ps->PowerSetting, &G_DISP_STATE) && ps->DataLength >= sizeof(DWORD)) {
+                dispOff = (*(DWORD *)ps->Data == 0);
+                Tick();
+            }
+        } else { skipGap = TRUE; GuardReset(); }
         return TRUE;
+    case WM_WTSSESSION_CHANGE:
+        if (w == WTS_SESSION_LOCK)        { sessLocked = TRUE;  Tick(); }
+        else if (w == WTS_SESSION_UNLOCK) { sessLocked = FALSE; Tick(); }
+        return 0;
     case WM_DISPLAYCHANGE: Layout(); return 0;
     case WM_COMMAND: {
         int id = LOWORD(w);
         if (id == ID_OPEN) ChooseVideo();
+        else if (id == ID_FOLDER) ChooseFolder();
+        else if (id == ID_NEXT) PlNext();
+        else if (id == ID_SHUF) cfg.shuffle = !cfg.shuffle;
+        else if (id >= ID_PLI0 && id < ID_PLI0 + 5) {
+            cfg.plInt = plInts[id - ID_PLI0];
+            plNextAt = (cfg.plMode && plN > 1 && cfg.plInt > 0 && player) ? GetTickCount64() + (ULONGLONG)cfg.plInt * 60000 : 0;
+        }
         else if (id == ID_PAUSE) {
             manualPause = !manualPause;
             if (player && ready) manualPause ? IMFPMediaPlayer_Pause(player) : IMFPMediaPlayer_Play(player);
         }
         else if (id == ID_MUTE) { cfg.mute = !cfg.mute; ApplyAudio(); }
         else if (id >= ID_VOL0 && id < ID_VOL0 + 5) { cfg.volume = (id - ID_VOL0) * 25; cfg.mute = 0; ApplyAudio(); }
+        else if (id >= ID_SPD0 && id < ID_SPD0 + 6) { cfg.speed = speeds[id - ID_SPD0]; ApplySpeed(); }
         else if (id >= ID_FIT0 && id < ID_FIT0 + 3) { cfg.fit = id - ID_FIT0; Layout(); }
-        else if (id == ID_START)  { manualPause = FALSE; if (!attached) TryAttach(); else StartVideo(); }
+        else if (id == ID_START)  { manualPause = FALSE; if (!attached) TryAttach(); else StartVideo(TRUE); }
         else if (id == ID_AMUTE)  { cfg.autoMute = !cfg.autoMute; if (!cfg.autoMute) { autoMuted = FALSE; ApplyAudio(); } }
         else if (id >= ID_G0 && id < ID_G0 + 4) { cfg.guard = id - ID_G0; GuardReset(); }
-        else if (id == ID_PFULL)  cfg.pFull  = !cfg.pFull;
-        else if (id == ID_PMAX)   cfg.pMax   = !cfg.pMax;
-        else if (id == ID_PBATT)  cfg.pBatt  = !cfg.pBatt;
-        else if (id == ID_PSAVER) cfg.pSaver = !cfg.pSaver;
+        else if (id == ID_PFULL)  cfg.pFull   = !cfg.pFull;
+        else if (id == ID_PMAX)   cfg.pMax    = !cfg.pMax;
+        else if (id == ID_PBATT)  cfg.pBatt   = !cfg.pBatt;
+        else if (id == ID_PSAVER) cfg.pSaver  = !cfg.pSaver;
+        else if (id == ID_PLOCK)  cfg.pLock   = !cfg.pLock;
+        else if (id == ID_PDISP)  cfg.pDisp   = !cfg.pDisp;
+        else if (id == ID_PREMOTE) cfg.pRemote = !cfg.pRemote;
+        else if (id >= ID_APPADD0 && id < ID_APPADD0 + 24) {
+            int i = id - ID_APPADD0;
+            if (i < nPick && cfg.nApps < MAXAPPS) { lstrcpynW(cfg.apps[cfg.nApps++], pick[i], 64); CheckApps(); Tick(); }
+        }
+        else if (id >= ID_APPDEL0 && id < ID_APPDEL0 + MAXAPPS) {
+            int i = id - ID_APPDEL0;
+            if (i < cfg.nApps) {
+                for (int j = i; j < cfg.nApps - 1; j++) lstrcpyW(cfg.apps[j], cfg.apps[j + 1]);
+                cfg.nApps--; CheckApps(); Tick();
+            }
+        }
+        else if (id >= ID_SCH0 && id < ID_SCH0 + 4) {
+            int i = id - ID_SCH0;
+            if (i == 0) {
+                cfg.sched = 0;
+                if (schedOff && HaveSource()) StartVideo(TRUE);
+            } else {
+                cfg.sched = 1; cfg.schedStart = presets[i - 1][0]; cfg.schedEnd = presets[i - 1][1];
+                Tick();
+            }
+        }
         else if (id == ID_AUTO)   { cfg.autostart = !cfg.autostart; SetAutostart(cfg.autostart); }
-        else if (id == ID_STOP)   { CloseVideo(); cfg.path[0] = 0; }
+        else if (id == ID_STOP)   {
+            CloseVideo(); PlFree();
+            cfg.path[0] = 0; cfg.folder[0] = 0; cfg.plMode = 0; cur[0] = 0; schedOff = FALSE;
+        }
         else if (id == ID_EXIT)   { DestroyWindow(h); return 0; }
         SaveCfg();
         return 0;
     }
     case WM_DESTROY:
         KillTimer(h, 1); KillTimer(h, 3);
+        WTSUnRegisterSessionNotification(h);
         CloseVideo();
+        PlFree();
         if (hWall && IsWindow(hWall)) DestroyWindow(hWall);
         TrayDel();
         SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, NULL, 0);  // repaint desktop
@@ -516,10 +826,11 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cl, int sh) {
     (void)hp; (void)cl; (void)sh;
     HANDLE mx = CreateMutexW(NULL, TRUE, L"LiteWall_SingleInstance");
     if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
-    SetProcessDPIAware();
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     LoadCfg();
-    hIcon = MakeIcon();
+    hIcon = (HICON)LoadImageW(hi, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                              GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
+    if (!hIcon) hIcon = LoadIconW(NULL, IDI_APPLICATION);
 
     WNDCLASSW wc = {0};
     wc.lpfnWndProc = MainProc; wc.hInstance = hi; wc.lpszClassName = L"LiteWallMain"; wc.hIcon = hIcon;
@@ -530,13 +841,18 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cl, int sh) {
 
     WM_TASKBAR = RegisterWindowMessageW(L"TaskbarCreated");
     hMain = CreateWindowExW(0, L"LiteWallMain", APPNAME, WS_POPUP, 0, 0, 0, 0, NULL, NULL, hi, NULL);
+    WTSRegisterSessionNotification(hMain, NOTIFY_FOR_THIS_SESSION);
+    HPOWERNOTIFY hpn = RegisterPowerSettingNotification(hMain, &G_DISP_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
     TrayAdd();
+    if (cfg.plMode) PlInit();
+    CheckApps();
     TryAttach();
     SetTimer(hMain, 1, 1000, NULL);
     SetTimer(hMain, 3, 700, NULL);
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    if (hpn) UnregisterPowerSettingNotification(hpn);
     CoUninitialize();
     ReleaseMutex(mx);
     return 0;
