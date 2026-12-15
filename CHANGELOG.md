@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.0
+- Fix: flicker when the video loops. The video now restarts just before its end instead of stopping, and the wallpaper window no longer repaints black over a playing video.
+- New: live status (Running / Paused / Removed + cause) at the top of the tray menu and in the tray tooltip.
+- New: Rotate 90 / 180 / 270 (experimental, Video Processor MFT effect).
+- New: smooth fade transition when the playlist changes video (off / 0.3 s / 0.6 s / 1 s).
+- New settings keys: `rotate`, `transitionMs`.
+- Menu shows the current video name and position in the playlist.
+
 ## 1.1.0
 - Playlist / folder wallpaper with shuffle; change on video end or every 5 / 15 / 30 / 60 min; "Next video".
 - Pause on lock screen, display off and remote session.

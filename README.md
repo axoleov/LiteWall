@@ -4,7 +4,7 @@
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![platform: Windows 10/11](https://img.shields.io/badge/platform-Windows%2010%2F11-lightgrey)
 
-An ultra-light live wallpaper for Windows. One small executable (about 50 KB). No installer, no runtime, no background services.
+An ultra-light live wallpaper for Windows. One small executable (about 60 KB). No installer, no runtime, no background services.
 
 Pick a video, it plays behind your desktop icons. That's it.
 
@@ -14,10 +14,12 @@ Get `LiteWall.exe` from the [latest release](https://github.com/axoleov/LiteWall
 
 ## Features
 
-- Any video as desktop wallpaper
-- **Playlist / folder**: pick a folder, shuffle or play in order, switch when a video ends or every 5 / 15 / 30 / 60 minutes
+- Any video as desktop wallpaper, with a **seamless loop** (the video restarts just before its end instead of stopping, so there is no black flash)
+- **Live status** in the right-click menu and tray tooltip: Running, Paused or Removed, with the cause (fullscreen app, `game.exe` running, on battery, locked PC, outside schedule, high CPU, low RAM, ...)
+- **Playlist / folder**: pick a folder, shuffle or play in order, switch when a video ends or every 5 / 15 / 30 / 60 minutes, with a **smooth fade transition** (off / 0.3 s / 0.6 s / 1 s)
 - **Playback speed**: 0.25x, 0.5x, 0.75x, 1x, 1.5x, 2x
 - Scaling modes: Fill, Fit, Stretch
+- **Rotate** 90 / 180 / 270 degrees (experimental, see limitations)
 - Volume control and mute
 - **Auto-mute** when another app is playing sound, auto-unmute when it stops
 - **Power saving**: pause on fullscreen app, maximized window, battery, battery saver
@@ -45,6 +47,12 @@ If the performance guard removes the wallpaper, use tray > **Start wallpaper** t
 | `scheduleStartHour`, `scheduleEndHour` | Custom schedule, 0-23. Used when `schedule=1`. Overnight ranges work (22 to 6). |
 | `blockApps` | Semicolon-separated exe names, e.g. `game.exe;obs64.exe` |
 | `speedPercent` | Playback speed in percent, 10 to 400 |
+| `rotate` | 0, 90, 180 or 270 |
+| `transitionMs` | Playlist fade length in milliseconds, 0 to 3000 (0 = off) |
+
+### Status
+
+Right-click the tray icon: the first line shows the state, for example `Status: Paused - fullscreen app` or `Status: Removed - CPU usage stayed very high`. Hovering the tray icon shows the same text.
 
 Outside the schedule the wallpaper is **stopped** (your normal wallpaper shows), not paused.
 
@@ -78,6 +86,9 @@ GitHub Actions builds `LiteWall.exe` on every push. Pushing a tag like `v1.0.0` 
 
 ## Known limitations
 
+- **Rotate is experimental.** It uses the Windows Video Processor MFT as an MFPlay effect (Windows 10+). If the direction is wrong, pick the opposite angle (90 / 270). If a video does not play after rotating, set Rotate back to Normal.
+- Transition is a fade through black, not a cross-dissolve between two videos.
+- Seamless loop restarts the video about 0.1 s before the end. A very short freeze on the last frame is possible on some videos. Videos whose first and last frames match loop best.
 - Primary monitor only.
 - Playlist scans the chosen folder only (no subfolders) when you pick it or start the app.
 - "Pause while apps run" checks whether the process is running, not whether its window is focused.
@@ -89,6 +100,7 @@ GitHub Actions builds `LiteWall.exe` on every push. Pushing a tag like `v1.0.0` 
 ## Roadmap
 
 - Multi-monitor support
+- True cross-dissolve transition and GPU-side rotation (needs a Media Engine based renderer)
 - Installer with uninstall
 - Scaling improvements
 - GPU load in performance guard
