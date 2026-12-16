@@ -1,4 +1,4 @@
-// LiteWall 1.2.0 - tiny live wallpaper for Windows 10/11. Pure Win32 + Media Foundation (MFPlay).
+// LiteWall 1.3.0 - tiny live wallpaper for Windows 10/11. Pure Win32 + Media Foundation (MFPlay).
 #define UNICODE
 #define _UNICODE
 #define WINVER 0x0A00
@@ -17,6 +17,7 @@
 #include <audioclient.h>
 #include <audiopolicy.h>
 #include <endpointvolume.h>
+#include "rotmft.h"
 
 #define WM_TRAY (WM_APP + 1)
 #define WM_MFP  (WM_APP + 2)
@@ -25,7 +26,6 @@
 
 enum {
     ID_OPEN = 1, ID_PAUSE, ID_MUTE, ID_STOP, ID_AUTO, ID_EXIT, ID_START, ID_AMUTE,
-    ID_FOLDER, ID_NEXT, ID_SHUF,
     ID_VOL0 = 10,   // 10..14 => 0,25,50,75,100
     ID_FIT0 = 20,   // 20..22 => fill, fit, stretch
     ID_PFULL = 30, ID_PMAX, ID_PBATT, ID_PSAVER, ID_PLOCK, ID_PDISP, ID_PREMOTE,
@@ -36,7 +36,8 @@ enum {
     ID_ROT0 = 80,   // 80..83 => rotate 0/90/180/270
     ID_TR0 = 90,    // 90..93 => transition off/fast/normal/slow
     ID_APPADD0 = 100, // 100..123
-    ID_APPDEL0 = 130  // 130..149
+    ID_APPDEL0 = 130, // 130..149
+    ID_FOLDER = 200, ID_NEXT, ID_SHUF, ID_PURGE
 };
 
 typedef struct {
@@ -57,7 +58,7 @@ static WCHAR iniPath[MAX_PATH], cur[MAX_PATH];
 static HWND  hMain, hWall, hFade;
 static HICON hIcon;
 static BOOL  attached, ready, manualPause, errShown, autoMuted, skipGap;
-static BOOL  sessLocked, dispOff, appBlocked, schedOff, switching;
+static BOOL  sessLocked, dispOff, appBlocked, schedOff, switching, purged;
 static int   trans;                       // 0 idle, 1 fade out, 2 loading, 3 fade in
 static ULONGLONG tT0, loopHold;
 static LONGLONG gDur;                     // video duration, 100 ns
@@ -73,8 +74,6 @@ static const int presets[3][2] = {{18, 6}, {6, 18}, {22, 6}};
 static const int rots[] = {0, 90, 180, 270};
 static const int transMss[] = {0, 300, 600, 1000};
 
-static const GUID G_VPMFT = {0x88753B26,0x5B24,0x49bd,{0xB2,0xE7,0x0C,0x44,0x5C,0x78,0xC9,0x82}};
-static const GUID G_VPC2_IID = {0xbde633d3,0xe1dc,0x4a7f,{0xa6,0x93,0xbb,0xae,0x39,0x9c,0x4a,0x20}};
 static const GUID G_DISP_STATE = {0x6fe69556,0x704a,0x47a0,{0x8f,0x24,0xc2,0x8d,0x93,0x6f,0xda,0x47}};
 
 static DWORD rs;
@@ -143,6 +142,7 @@ static void LoadCfg(void) {
     }
 }
 static void SaveCfg(void) {
+    if (purged) return;                  /* "Remove LiteWall" was used: never write settings again */
     WCHAR buf[1400] = L"";
     WritePrivateProfileStringW(L"s", L"path", cfg.path, iniPath);
     WritePrivateProfileStringW(L"s", L"folder", cfg.folder, iniPath);
@@ -408,26 +408,27 @@ static void GuardTick(void) {
 }
 
 /* ---------- start / next ---------- */
-static HRESULT StartRotated(void) {      // experimental: Video Processor MFT as an MFPlay effect
+static HRESULT StartRotated(void) {      // software rotation: our own MFT inserted as an MFPlay effect
     IMFPMediaPlayer *p = NULL;
     HRESULT hr = MFPCreateMediaPlayer(NULL, FALSE, 0, (IMFPMediaPlayerCallback *)&cbObj, hWall, &p);
     if (FAILED(hr)) return hr;
-    IUnknown *mft = NULL;
-    if (SUCCEEDED(CoCreateInstance(&G_VPMFT, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&mft))) {
-        IMFVideoProcessorControl2 *c2 = NULL;
-        if (SUCCEEDED(IUnknown_QueryInterface(mft, &G_VPC2_IID, (void **)&c2))) {
-            if (SUCCEEDED(IMFVideoProcessorControl2_SetRotationOverride(c2, (UINT)cfg.rot)))
-                IMFPMediaPlayer_InsertEffect(p, mft, TRUE);
-            IMFVideoProcessorControl2_Release(c2);
-        }
-        IUnknown_Release(mft);
-    }
+    IMFTransform *mft = RotMftCreate(cfg.rot);
+    if (!mft) { IMFPMediaPlayer_Shutdown(p); IMFPMediaPlayer_Release(p); return E_OUTOFMEMORY; }
+    hr = IMFPMediaPlayer_InsertEffect(p, (IUnknown *)mft, FALSE);          /* required effect */
+    IMFTransform_Release(mft);
     IMFPMediaItem *it = NULL;
-    hr = IMFPMediaPlayer_CreateMediaItemFromURL(p, cur, TRUE, 0, &it);
+    if (SUCCEEDED(hr)) hr = IMFPMediaPlayer_CreateMediaItemFromURL(p, cur, TRUE, 0, &it);
     if (SUCCEEDED(hr)) { hr = IMFPMediaPlayer_SetMediaItem(p, it); IMFPMediaItem_Release(it); }
     if (FAILED(hr)) { IMFPMediaPlayer_Shutdown(p); IMFPMediaPlayer_Release(p); return hr; }
     player = p;
     return S_OK;
+}
+static void RotateFailed(HRESULT hr) {   // turn rotation off and say so
+    WCHAR b[160];
+    cfg.rot = 0;
+    SaveCfg();
+    wsprintfW(b, L"Rotation could not be applied (error 0x%08X) and was turned off.", (unsigned)hr);
+    Balloon(APPNAME, b);
 }
 static void StartVideo(BOOL notify) {
     CloseVideo();
@@ -447,8 +448,9 @@ static void StartVideo(BOOL notify) {
     }
     schedOff = FALSE;
     if (GetFileAttributesW(cur) == INVALID_FILE_ATTRIBUTES) { Fail(L"File not found.", 0x80070002); return; }
-    HRESULT hr = cfg.rot ? StartRotated()
-                         : MFPCreateMediaPlayer(cur, !manualPause, 0, (IMFPMediaPlayerCallback *)&cbObj, hWall, &player);
+    HRESULT hr = S_OK;
+    if (cfg.rot) { hr = StartRotated(); if (FAILED(hr)) { player = NULL; RotateFailed(hr); } }
+    if (!cfg.rot) hr = MFPCreateMediaPlayer(cur, !manualPause, 0, (IMFPMediaPlayerCallback *)&cbObj, hWall, &player);
     if (FAILED(hr)) { player = NULL; Fail(L"Cannot create player.", hr); return; }
     removeWhy[0] = 0;
     gStart = GetTickCount64();
@@ -505,6 +507,36 @@ static void LoopTick(void) {
         IMFPMediaPlayer_SetPosition(player, &MFP_POSITIONTYPE_100NS, &v);
         loopHold = now + 800;
     }
+}
+
+/* ---------- "Remove LiteWall": erase every trace except the exe ---------- */
+static void DelRegValue(const WCHAR *sub, const WCHAR *val) {
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, sub, 0, KEY_SET_VALUE, &k) == ERROR_SUCCESS) { RegDeleteValueW(k, val); RegCloseKey(k); }
+}
+static BOOL PurgeAll(void) {
+    if (MessageBoxW(NULL,
+            L"Remove LiteWall from this PC?\n\n"
+            L"This deletes all LiteWall settings and saved data and the Windows startup entry, "
+            L"so it is as if LiteWall never ran on this PC.\n"
+            L"The LiteWall.exe file itself is NOT deleted.\n\n"
+            L"LiteWall will close. Continue?", APPNAME, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return FALSE;
+    purged = TRUE;                                   /* from now on SaveCfg() does nothing */
+    CloseVideo();
+    SetAutostart(FALSE);                             /* HKCU\...\Run\LiteWall */
+    DelRegValue(L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run", APPNAME);
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\" APPNAME);
+    WCHAR dir[MAX_PATH + 2];
+    GetEnvironmentVariableW(L"APPDATA", dir, MAX_PATH);
+    lstrcatW(dir, L"\\" APPNAME);                    /* %APPDATA%\LiteWall (settings.ini lives here) */
+    dir[lstrlenW(dir) + 1] = 0;                      /* double NUL for SHFileOperation */
+    SHFILEOPSTRUCTW op = {0};
+    op.wFunc = FO_DELETE; op.pFrom = dir;
+    op.fFlags = FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
+    SHFileOperationW(&op);
+    MessageBoxW(NULL, L"All LiteWall data was removed from this PC.\nYou can delete LiteWall.exe now if you want.",
+                APPNAME, MB_ICONINFORMATION);
+    return TRUE;
 }
 
 /* ---------- WorkerW attach ---------- */
@@ -686,12 +718,14 @@ static void Tick(void) {
 static void OnMfp(int type, HRESULT hr) {
     if (!player) return;
     if (FAILED(hr) && type != MFP_EVENT_TYPE_PLAYBACK_ENDED) {
+        if (!ready && cfg.rot) { CloseVideo(); RotateFailed(hr); StartVideo(FALSE); return; }
         if (!ready) { CloseVideo(); Fail(L"Cannot play this video.", hr); }
         return;
     }
     if (type == MFP_EVENT_TYPE_MEDIAITEM_SET) {
         SIZE sz = {0}, ar = {0};
         if (SUCCEEDED(IMFPMediaPlayer_GetNativeVideoSize(player, &sz, &ar))) { vidW = sz.cx; vidH = sz.cy; }
+        if (cfg.rot && g_rotOutW > 0 && g_rotOutH > 0) { vidW = (int)g_rotOutW; vidH = (int)g_rotOutH; }   /* rotated size */
         PROPVARIANT dv; dv.vt = VT_EMPTY; gDur = 0;
         if (SUCCEEDED(IMFPMediaPlayer_GetDuration(player, &MFP_POSITIONTYPE_100NS, &dv)) && dv.vt == VT_I8)
             gDur = dv.hVal.QuadPart;
@@ -760,7 +794,7 @@ static void ShowMenu(void) {
     static const WCHAR *gn[] = {L"Off", L"Low sensitivity", L"Medium", L"High sensitivity"};
     static const WCHAR *pn[] = {L"When video ends", L"Every 5 minutes", L"Every 15 minutes", L"Every 30 minutes", L"Every hour"};
     static const WCHAR *sn[] = {L"0.25x", L"0.5x", L"0.75x", L"Normal (1x)", L"1.5x", L"2x"};
-    static const WCHAR *rn[] = {L"Normal (0\x00b0)", L"90\x00b0", L"180\x00b0", L"270\x00b0"};
+    static const WCHAR *rn[] = {L"Normal (0\x00b0)", L"90\x00b0 clockwise", L"180\x00b0", L"90\x00b0 counter-clockwise"};
     static const WCHAR *tn[] = {L"Off", L"Fast (0.3 s)", L"Normal (0.6 s)", L"Slow (1 s)"};
     static const WCHAR *schn[] = {L"Always on", L"Only 6 PM - 6 AM", L"Only 6 AM - 6 PM", L"Only 10 PM - 6 AM"};
 
@@ -834,7 +868,7 @@ static void ShowMenu(void) {
     AppendMenuW(m, MF_POPUP, (UINT_PTR)vol, L"Volume");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)sp, L"Playback speed");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)fit, L"Scaling");
-    AppendMenuW(m, MF_POPUP, (UINT_PTR)rt, L"Rotate (experimental)");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)rt, L"Rotate video");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_POPUP, (UINT_PTR)pw, L"Power saving");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)ap, L"Pause when apps run");
@@ -843,6 +877,7 @@ static void ShowMenu(void) {
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING | CK(cfg.autostart), ID_AUTO, L"Start with Windows");
     AppendMenuW(m, MF_STRING, ID_STOP, L"Remove wallpaper");
+    AppendMenuW(m, MF_STRING, ID_PURGE, L"Remove LiteWall (delete all data)...");
     AppendMenuW(m, MF_STRING, ID_EXIT, L"Exit");
 
     POINT pt; GetCursorPos(&pt);
@@ -977,6 +1012,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             CloseVideo(); PlFree();
             cfg.path[0] = 0; cfg.folder[0] = 0; cfg.plMode = 0; cur[0] = 0; schedOff = FALSE; removeWhy[0] = 0;
         }
+        else if (id == ID_PURGE)  { if (PurgeAll()) DestroyWindow(h); return 0; }
         else if (id == ID_EXIT)   { DestroyWindow(h); return 0; }
         SaveCfg();
         return 0;

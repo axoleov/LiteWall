@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.3.0
+- Fix: Rotate did not work. Rewritten: LiteWall now rotates frames itself with a small built-in Media Foundation filter (90 clockwise, 180, 90 counter-clockwise). If rotation cannot be applied it turns itself off and shows the error code.
+- New: "Remove LiteWall (delete all data)..." removes all settings, saved data and the startup entry, then closes. The exe is left in place.
+- Fix: the Volume 0% and 25% menu items were wired to "Next video" and "Shuffle" (menu id clash since 1.1.0).
+
 ## 1.2.0
 - Fix: flicker when the video loops. The video now restarts just before its end instead of stopping, and the wallpaper window no longer repaints black over a playing video.
 - New: live status (Running / Paused / Removed + cause) at the top of the tray menu and in the tray tooltip.
