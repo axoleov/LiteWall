@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.4.0
+- Fix: a true seamless infinite loop. Instead of rewinding one player (which always hitches), a second player is pre-rolled about 2.5 s before the end in a window behind the first, started a few milliseconds before the end and raised over it. The finished player is then closed. Clips shorter than 3 s still use a simple restart.
+- Fix: the wallpaper windows clip each other (WS_CLIPSIBLINGS) so the standby window can never paint over the visible one.
+- Docs: new "Antivirus warnings" section (what the app does, how to verify the download, how to report a false positive).
+
 ## 1.3.0
 - Fix: Rotate did not work. Rewritten: LiteWall now rotates frames itself with a small built-in Media Foundation filter (90 clockwise, 180, 90 counter-clockwise). If rotation cannot be applied it turns itself off and shows the error code.
 - New: "Remove LiteWall (delete all data)..." removes all settings, saved data and the startup entry, then closes. The exe is left in place.

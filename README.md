@@ -4,7 +4,7 @@
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![platform: Windows 10/11](https://img.shields.io/badge/platform-Windows%2010%2F11-lightgrey)
 
-An ultra-light live wallpaper for Windows. One small executable (about 65 KB). No installer, no runtime, no background services.
+An ultra-light live wallpaper for Windows. One small executable (about 70 KB). No installer, no runtime, no background services.
 
 Pick a video, it plays behind your desktop icons. That's it.
 
@@ -14,7 +14,7 @@ Get `LiteWall.exe` from the [latest release](https://github.com/axoleov/LiteWall
 
 ## Features
 
-- Any video as desktop wallpaper, with a **seamless loop** (the video restarts just before its end instead of stopping, so there is no black flash)
+- Any video as desktop wallpaper, with a **seamless infinite loop**: a second copy of the video is pre-rolled in the background and takes over a few milliseconds before the end, so the picture never stops (no black flash, no restart hitch)
 - **Live status** in the right-click menu and tray tooltip: Running, Paused or Removed, with the cause (fullscreen app, `game.exe` running, on battery, locked PC, outside schedule, high CPU, low RAM, ...)
 - **Playlist / folder**: pick a folder, shuffle or play in order, switch when a video ends or every 5 / 15 / 30 / 60 minutes, with a **smooth fade transition** (off / 0.3 s / 0.6 s / 1 s)
 - **Playback speed**: 0.25x, 0.5x, 0.75x, 1x, 1.5x, 2x
@@ -99,7 +99,7 @@ GitHub Actions builds `LiteWall.exe` on every push. Pushing a tag like `v1.0.0` 
 
 - **Rotate is done in software** (a small filter inside LiteWall rotates every frame), so it uses extra CPU, roughly like decoding the video a second time; use it on 1080p or smaller videos. If rotation cannot be applied, LiteWall turns it off and shows a notification with the error code.
 - Transition is a fade through black, not a cross-dissolve between two videos.
-- Seamless loop restarts the video about 0.1 s before the end. A very short freeze on the last frame is possible on some videos. Videos whose first and last frames match loop best.
+- Seamless loop: about 2.5 s before each loop ends, LiteWall briefly opens a second copy of the video, so CPU and RAM rise for a moment around the loop point. Clips shorter than 3 s use a simple restart instead, which can still show a tiny hitch. A very small audio click at the loop point is possible if the file's audio does not loop cleanly. Videos whose last frame matches the first frame look best.
 - Primary monitor only.
 - Playlist scans the chosen folder only (no subfolders) when you pick it or start the app.
 - "Pause while apps run" checks whether the process is running, not whether its window is focused.
@@ -107,6 +107,19 @@ GitHub Actions builds `LiteWall.exe` on every push. Pushing a tag like `v1.0.0` 
 - The exe is unsigned, so Windows SmartScreen or antivirus may warn. Verify the SHA-256 checksum on the release page, or build it yourself.
 - Not compatible with Windows N editions without the Media Feature Pack.
 - Do not commit copyrighted videos to this repository.
+
+## Antivirus warnings
+
+LiteWall is a small, unsigned, rarely seen program, and it does things that generic scanners (Avast `IDP.Generic`, Windows SmartScreen, ...) look at suspiciously: it attaches a window behind the desktop icons (the `Progman`/`WorkerW` technique every live-wallpaper app uses), can add a Windows startup entry when you tick "Start with Windows", reads the process list for "Pause when apps run", and "Remove LiteWall" deletes its own settings and registry values. Heuristic and behaviour-based detections are often false positives for such programs.
+
+What you can check yourself:
+
+- The exe has no networking code: it imports no `ws2_32`, `wininet` or `winhttp` DLLs, and contains no URLs.
+- It only writes to `%APPDATA%\LiteWall\settings.ini` and, if you enable it, `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+- Verify the download: in PowerShell run `Get-FileHash .\LiteWall.exe -Algorithm SHA256` and compare it with `LiteWall.exe.sha256` on the release page.
+- Or build it yourself from this source (see Build) and run your own exe.
+
+If your antivirus still blocks it, you can send the file to the vendor as a false positive (Avast: https://www.avast.com/false-positive-file-form.php) or add an exclusion for the exe. Only do this if the SHA-256 matches the release, or you built it yourself. Code signing would remove most of these warnings but needs a paid certificate.
 
 ## Roadmap
 

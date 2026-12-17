@@ -1,4 +1,4 @@
-// LiteWall 1.3.0 - tiny live wallpaper for Windows 10/11. Pure Win32 + Media Foundation (MFPlay).
+// LiteWall 1.4.0 - tiny live wallpaper for Windows 10/11. Pure Win32 + Media Foundation (MFPlay).
 #define UNICODE
 #define _UNICODE
 #define WINVER 0x0A00
@@ -55,17 +55,16 @@ typedef struct {
 
 static Cfg   cfg;
 static WCHAR iniPath[MAX_PATH], cur[MAX_PATH];
-static HWND  hMain, hWall, hFade;
+static HWND  hMain, hFade;
 static HICON hIcon;
-static BOOL  attached, ready, manualPause, errShown, autoMuted, skipGap;
+static BOOL  attached, manualPause, errShown, autoMuted, skipGap, sbPlaying, sbFail;
 static BOOL  sessLocked, dispOff, appBlocked, schedOff, switching, purged;
 static int   trans;                       // 0 idle, 1 fade out, 2 loading, 3 fade in
 static ULONGLONG tT0, loopHold;
-static LONGLONG gDur;                     // video duration, 100 ns
+static UINT loopIv = 40;                 // loop timer period (shorter near the end of a video)
 static const WCHAR *pauseWhy;
 static WCHAR whyBuf[96], blockedBy[64], removeWhy[128], tipLast[128];
 static UINT  WM_TASKBAR;
-static IMFPMediaPlayer *player;
 static int   vidW, vidH;
 static ULONGLONG gStart, plNextAt;
 static const int speeds[] = {25, 50, 75, 100, 150, 200};
@@ -176,7 +175,15 @@ static void SetAutostart(BOOL on) {
 
 /* ---------- MFPlay callback (COM object in plain C) ---------- */
 static const GUID IID_CB = {0x766C8FFB,0x5FDB,0x4fea,{0xA2,0x8D,0xB9,0x12,0x99,0x6F,0x51,0xBD}};
-typedef struct { IMFPMediaPlayerCallbackVtbl *lpVtbl; } CB;
+typedef struct { IMFPMediaPlayerCallbackVtbl *lpVtbl; int slot; } CB;
+/* Two player "slots": the front one is on screen, the other one is a pre-rolled standby used for the seamless loop. */
+typedef struct { IMFPMediaPlayer *p; HWND wnd; BOOL rdy; LONGLONG dur; UINT8 gen; CB cb; } Slot;
+static Slot S[2];
+static int  fr;                                    /* index of the front slot */
+#define player (S[fr].p)
+#define hWall  (S[fr].wnd)
+#define ready  (S[fr].rdy)
+#define gDur   (S[fr].dur)
 static HRESULT STDMETHODCALLTYPE CB_QI(IMFPMediaPlayerCallback *t, REFIID r, void **o) {
     if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_CB)) { *o = t; return S_OK; }
     *o = NULL; return E_NOINTERFACE;
@@ -184,11 +191,11 @@ static HRESULT STDMETHODCALLTYPE CB_QI(IMFPMediaPlayerCallback *t, REFIID r, voi
 static ULONG STDMETHODCALLTYPE CB_AddRef(IMFPMediaPlayerCallback *t) { (void)t; return 2; }
 static ULONG STDMETHODCALLTYPE CB_Release(IMFPMediaPlayerCallback *t) { (void)t; return 1; }
 static void STDMETHODCALLTYPE CB_Event(IMFPMediaPlayerCallback *t, MFP_EVENT_HEADER *h) {
-    (void)t;
-    PostMessageW(hMain, WM_MFP, (WPARAM)h->eEventType, (LPARAM)h->hrEvent);
+    CB *c = (CB *)t;
+    PostMessageW(hMain, WM_MFP, ((WPARAM)S[c->slot].gen << 24) | ((WPARAM)c->slot << 16) | ((WPARAM)h->eEventType & 0xffff),
+                 (LPARAM)h->hrEvent);
 }
 static IMFPMediaPlayerCallbackVtbl cbVtbl = { CB_QI, CB_AddRef, CB_Release, CB_Event };
-static CB cbObj = { &cbVtbl };
 
 /* ---------- playlist ---------- */
 static WCHAR **plist;
@@ -247,19 +254,11 @@ static void ApplyAudio(void) {
     IMFPMediaPlayer_SetVolume(player, cfg.volume / 100.0f);
 }
 static void ApplySpeed(void) {
-    if (player) IMFPMediaPlayer_SetRate(player, cfg.speed / 100.0f);
+    for (int k = 0; k < 2; k++) if (S[k].p) IMFPMediaPlayer_SetRate(S[k].p, cfg.speed / 100.0f);
 }
-static void Layout(void) {
-    if (!hWall) return;
-    HWND par = GetParent(hWall);
+static void LayoutSlot(int k) {
+    if (!S[k].p || !S[k].rdy) return;
     int W = GetSystemMetrics(SM_CXSCREEN), H = GetSystemMetrics(SM_CYSCREEN);
-    POINT p = {0, 0};
-    ScreenToClient(par, &p);
-    SetWindowPos(hWall, HWND_BOTTOM, p.x, p.y, W, H,
-                 SWP_NOACTIVATE | (ready ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
-    if (hFade && IsWindow(hFade)) SetWindowPos(hFade, NULL, p.x, p.y, W, H, SWP_NOZORDER | SWP_NOACTIVATE);
-    if (!player || !ready) return;
-
     MFVideoNormalizedRect src = {0.f, 0.f, 1.f, 1.f};
     DWORD ar = MFVideoARMode_None;
     if (cfg.fit == 1) ar = MFVideoARMode_PreservePicture;
@@ -268,16 +267,37 @@ static void Layout(void) {
         if (va > wa) { float f = (float)(wa / va); src.left = (1.f - f) / 2; src.right = src.left + f; }
         else         { float f = (float)(va / wa); src.top  = (1.f - f) / 2; src.bottom = src.top + f; }
     }
-    IMFPMediaPlayer_SetAspectRatioMode(player, ar);
-    IMFPMediaPlayer_SetVideoSourceRect(player, &src);
-    IMFPMediaPlayer_UpdateVideo(player);
+    IMFPMediaPlayer_SetAspectRatioMode(S[k].p, ar);
+    IMFPMediaPlayer_SetVideoSourceRect(S[k].p, &src);
+    IMFPMediaPlayer_UpdateVideo(S[k].p);
+}
+static void Layout(void) {
+    if (!hWall) return;
+    HWND par = GetParent(hWall);
+    int W = GetSystemMetrics(SM_CXSCREEN), H = GetSystemMetrics(SM_CYSCREEN);
+    POINT p = {0, 0};
+    ScreenToClient(par, &p);
+    for (int k = 0; k < 2; k++) {
+        if (!S[k].wnd || !IsWindow(S[k].wnd)) continue;
+        UINT f = SWP_NOACTIVATE | SWP_NOZORDER;
+        if (k == fr) f |= ready ? SWP_SHOWWINDOW : SWP_HIDEWINDOW;
+        SetWindowPos(S[k].wnd, NULL, p.x, p.y, W, H, f);
+    }
+    if (S[1 - fr].wnd && S[fr].wnd)             /* the standby window always stays behind the front one */
+        SetWindowPos(S[1 - fr].wnd, S[fr].wnd, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (hFade && IsWindow(hFade)) SetWindowPos(hFade, NULL, p.x, p.y, W, H, SWP_NOZORDER | SWP_NOACTIVATE);
+    LayoutSlot(0); LayoutSlot(1);
+}
+static void CloseSlot(int k, BOOL hide) {
+    S[k].rdy = FALSE; S[k].dur = 0; S[k].gen++;
+    if (S[k].p) { IMFPMediaPlayer_Shutdown(S[k].p); IMFPMediaPlayer_Release(S[k].p); S[k].p = NULL; }
+    if (hide && S[k].wnd && IsWindow(S[k].wnd)) ShowWindow(S[k].wnd, SW_HIDE);
 }
 static void CloseVideo(void) {
-    ready = FALSE; autoMuted = FALSE; gDur = 0;
+    autoMuted = FALSE; sbPlaying = FALSE; sbFail = FALSE;
     if (!switching) TransAbort();
-    if (player) { IMFPMediaPlayer_Shutdown(player); IMFPMediaPlayer_Release(player); player = NULL; }
+    CloseSlot(0, TRUE); CloseSlot(1, TRUE);
     MSG m; while (PeekMessageW(&m, hMain, WM_MFP, WM_MFP, PM_REMOVE)) {}   // drop stale events
-    if (hWall && IsWindow(hWall)) ShowWindow(hWall, SW_HIDE);
 }
 static void Fail(const WCHAR *why, HRESULT hr) {
     lstrcpynW(removeWhy, why, 128);
@@ -408,9 +428,9 @@ static void GuardTick(void) {
 }
 
 /* ---------- start / next ---------- */
-static HRESULT StartRotated(void) {      // software rotation: our own MFT inserted as an MFPlay effect
+static HRESULT StartRotated(int k) {      // software rotation: our own MFT inserted as an MFPlay effect
     IMFPMediaPlayer *p = NULL;
-    HRESULT hr = MFPCreateMediaPlayer(NULL, FALSE, 0, (IMFPMediaPlayerCallback *)&cbObj, hWall, &p);
+    HRESULT hr = MFPCreateMediaPlayer(NULL, FALSE, 0, (IMFPMediaPlayerCallback *)&S[k].cb, S[k].wnd, &p);
     if (FAILED(hr)) return hr;
     IMFTransform *mft = RotMftCreate(cfg.rot);
     if (!mft) { IMFPMediaPlayer_Shutdown(p); IMFPMediaPlayer_Release(p); return E_OUTOFMEMORY; }
@@ -420,7 +440,7 @@ static HRESULT StartRotated(void) {      // software rotation: our own MFT inser
     if (SUCCEEDED(hr)) hr = IMFPMediaPlayer_CreateMediaItemFromURL(p, cur, TRUE, 0, &it);
     if (SUCCEEDED(hr)) { hr = IMFPMediaPlayer_SetMediaItem(p, it); IMFPMediaItem_Release(it); }
     if (FAILED(hr)) { IMFPMediaPlayer_Shutdown(p); IMFPMediaPlayer_Release(p); return hr; }
-    player = p;
+    S[k].p = p;
     return S_OK;
 }
 static void RotateFailed(HRESULT hr) {   // turn rotation off and say so
@@ -449,8 +469,8 @@ static void StartVideo(BOOL notify) {
     schedOff = FALSE;
     if (GetFileAttributesW(cur) == INVALID_FILE_ATTRIBUTES) { Fail(L"File not found.", 0x80070002); return; }
     HRESULT hr = S_OK;
-    if (cfg.rot) { hr = StartRotated(); if (FAILED(hr)) { player = NULL; RotateFailed(hr); } }
-    if (!cfg.rot) hr = MFPCreateMediaPlayer(cur, !manualPause, 0, (IMFPMediaPlayerCallback *)&cbObj, hWall, &player);
+    if (cfg.rot) { hr = StartRotated(fr); if (FAILED(hr)) { player = NULL; RotateFailed(hr); } }
+    if (!cfg.rot) hr = MFPCreateMediaPlayer(cur, !manualPause, 0, (IMFPMediaPlayerCallback *)&S[fr].cb, hWall, &player);
     if (FAILED(hr)) { player = NULL; Fail(L"Cannot create player.", hr); return; }
     removeWhy[0] = 0;
     gStart = GetTickCount64();
@@ -487,22 +507,62 @@ static void TransTick(void) {
         if (e >= ms) TransAbort();
     }
 }
-/* seamless loop: restart just before the end so the player never stops (no black flash) */
+/* ---------- seamless infinite loop ----------
+ * A single player always shows a hitch when it rewinds. So, about 2.5 s before the end, a second player is opened
+ * in a hidden-behind window and pre-rolled (first frame decoded and shown, muted). A few ms before the end it is
+ * started and its window is raised over the first one: the picture never stops. The finished player is closed. */
+static void LoopTimer(UINT iv) { if (iv != loopIv) { loopIv = iv; SetTimer(hMain, 4, iv, NULL); } }
+static void StartStandby(void) {
+    int k = 1 - fr;
+    if (S[k].p || !S[k].wnd || sbFail) return;
+    HRESULT hr = cfg.rot ? StartRotated(k)
+                         : MFPCreateMediaPlayer(cur, FALSE, 0, (IMFPMediaPlayerCallback *)&S[k].cb, S[k].wnd, &S[k].p);
+    if (FAILED(hr)) { S[k].p = NULL; sbFail = TRUE; return; }
+    sbPlaying = FALSE;
+}
+static void SwapToStandby(void) {
+    int old = fr, nw = 1 - fr;
+    if (!S[nw].p || !S[nw].rdy) return;
+    if (!sbPlaying) IMFPMediaPlayer_Play(S[nw].p);
+    SetWindowPos(S[nw].wnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    IMFPMediaPlayer_UpdateVideo(S[nw].p);
+    fr = nw;
+    ApplyAudio();                               /* the new front player gets the real volume / mute state */
+    CloseSlot(old, FALSE);                      /* finished player: window stays, hidden behind the new one */
+    sbPlaying = FALSE; sbFail = FALSE;
+    gStart = GetTickCount64(); loopHold = gStart + 500;
+}
 static void LoopTick(void) {
     if (!player || !ready || gDur <= 0 || trans) return;
     ULONGLONG now = GetTickCount64();
     if (now < loopHold) return;
     MFP_MEDIAPLAYER_STATE st;
-    if (FAILED(IMFPMediaPlayer_GetState(player, &st)) || st != MFP_MEDIAPLAYER_STATE_PLAYING) return;
+    if (FAILED(IMFPMediaPlayer_GetState(player, &st)) || st != MFP_MEDIAPLAYER_STATE_PLAYING) { LoopTimer(100); return; }
     PROPVARIANT p; p.vt = VT_EMPTY;
     if (FAILED(IMFPMediaPlayer_GetPosition(player, &MFP_POSITIONTYPE_100NS, &p)) || p.vt != VT_I8) return;
-    double rate = cfg.speed / 100.0; if (rate < 1) rate = 1;
+    double spd = cfg.speed / 100.0;
+    double totalMs = (double)gDur / 10000.0 / spd;
+    double remMs = (double)(gDur - p.hVal.QuadPart) / 10000.0 / spd;        /* real time left in this video */
     BOOL advance = cfg.plMode && plN > 1 && cfg.plInt == 0;
-    LONGLONG lead = (LONGLONG)(1200000.0 * rate);                     // 120 ms
-    if (advance && cfg.transMs > 0) lead += (LONGLONG)(cfg.transMs * 10000.0 * rate);
-    if (gDur < lead * 2 || p.hVal.QuadPart + lead < gDur) return;
-    if (advance) { loopHold = now + 3000; BeginSwitch(); }
-    else {
+
+    if (advance) {                                                          /* playlist: go to the next video */
+        double leadMs = 120.0 + (cfg.transMs > 0 ? cfg.transMs : 0);
+        if (totalMs < leadMs * 2 || remMs > leadMs) { LoopTimer(remMs < leadMs + 400.0 ? 15 : 100); return; }
+        loopHold = now + 3000; BeginSwitch(); return;
+    }
+    int k = 1 - fr;
+    BOOL longClip = totalMs >= 3000.0;
+    if (longClip) {                                                         /* seamless loop with the standby player */
+        if (remMs > 2500.0) { LoopTimer(100); return; }
+        if (!S[k].p) StartStandby();
+        LoopTimer(remMs > 400.0 ? 50 : 10);
+        if (S[k].p && S[k].rdy) {
+            if (!sbPlaying && remMs <= 60.0) { IMFPMediaPlayer_Play(S[k].p); sbPlaying = TRUE; }
+            if (remMs <= 15.0) { SwapToStandby(); return; }
+            return;
+        }
+    }
+    if (remMs <= 120.0) {                                                   /* fallback: short clip or standby not ready */
         PROPVARIANT v; v.vt = VT_I8; v.hVal.QuadPart = 0;
         IMFPMediaPlayer_SetPosition(player, &MFP_POSITIONTYPE_100NS, &v);
         loopHold = now + 800;
@@ -557,21 +617,22 @@ static HWND FindWorker(void) {
     return w;
 }
 static LRESULT CALLBACK WallProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    Slot *s = &S[(int)GetWindowLongPtrW(h, GWLP_USERDATA) & 1];
     switch (m) {
     case WM_ERASEBKGND: {
-        if (ready) return 1;                 // never paint black over a playing video
+        if (s->rdy) return 1;                /* never paint black over a playing video */
         RECT r; GetClientRect(h, &r);
         FillRect((HDC)w, &r, (HBRUSH)GetStockObject(BLACK_BRUSH));
         return 1;
     }
     case WM_PAINT: {
         PAINTSTRUCT ps; BeginPaint(h, &ps);
-        if (player && ready) IMFPMediaPlayer_UpdateVideo(player);
+        if (s->p && s->rdy) IMFPMediaPlayer_UpdateVideo(s->p);
         EndPaint(h, &ps);
         return 0;
     }
     case WM_SIZE:
-        if (player && ready) IMFPMediaPlayer_UpdateVideo(player);
+        if (s->p && s->rdy) IMFPMediaPlayer_UpdateVideo(s->p);
         return 0;
     }
     return DefWindowProcW(h, m, w, l);
@@ -579,14 +640,19 @@ static LRESULT CALLBACK WallProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 static BOOL TryAttach(void) {
     HWND worker = FindWorker();
     if (!worker) return FALSE;
-    if (!hWall) {
-        hWall = CreateWindowExW(WS_EX_NOACTIVATE, L"LiteWallWall", APPNAME, WS_POPUP,
-                                0, 0, 100, 100, NULL, NULL, GetModuleHandleW(NULL), NULL);
-        if (!hWall) return FALSE;
+    LONG_PTR st;
+    for (int k = 0; k < 2; k++) {
+        if (!S[k].wnd || !IsWindow(S[k].wnd)) {
+            S[k].wnd = CreateWindowExW(WS_EX_NOACTIVATE, L"LiteWallWall", APPNAME, WS_POPUP,
+                                       0, 0, 100, 100, NULL, NULL, GetModuleHandleW(NULL), NULL);
+            if (!S[k].wnd) return FALSE;
+            SetWindowLongPtrW(S[k].wnd, GWLP_USERDATA, (LONG_PTR)k);
+        }
+        SetParent(S[k].wnd, worker);
+        st = GetWindowLongPtrW(S[k].wnd, GWL_STYLE);
+        SetWindowLongPtrW(S[k].wnd, GWL_STYLE, (st & ~(WS_POPUP | WS_VISIBLE)) | WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS);
+        SetWindowPos(S[k].wnd, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     }
-    SetParent(hWall, worker);
-    LONG_PTR st = GetWindowLongPtrW(hWall, GWL_STYLE);
-    SetWindowLongPtrW(hWall, GWL_STYLE, (st & ~(WS_POPUP | WS_VISIBLE)) | WS_CHILD | WS_CLIPCHILDREN);
     if (!hFade || !IsWindow(hFade))
         hFade = CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE, L"LiteWallFade", APPNAME, WS_POPUP,
                                 0, 0, 100, 100, NULL, NULL, GetModuleHandleW(NULL), NULL);
@@ -605,8 +671,8 @@ static void ResetWall(void) {          // explorer restarted
     CloseVideo();
     lstrcpyW(removeWhy, L"restarting after Explorer restart");
     if (hFade && IsWindow(hFade)) DestroyWindow(hFade);
-    if (hWall && IsWindow(hWall)) DestroyWindow(hWall);
-    hFade = hWall = NULL; attached = FALSE;
+    for (int k = 0; k < 2; k++) { if (S[k].wnd && IsWindow(S[k].wnd)) DestroyWindow(S[k].wnd); S[k].wnd = NULL; }
+    hFade = NULL; attached = FALSE;
 }
 
 /* ---------- pause rules ---------- */
@@ -689,7 +755,7 @@ static void UpdateTip(void) {
 }
 static void Tick(void) {
     static int appN;
-    if (hWall && !IsWindow(hWall)) ResetWall();
+    if ((S[0].wnd && !IsWindow(S[0].wnd)) || (S[1].wnd && !IsWindow(S[1].wnd))) ResetWall();
     if (hFade && !IsWindow(hFade)) hFade = NULL;
     if (!attached) { TryAttach(); UpdateTip(); return; }
 
@@ -715,7 +781,25 @@ static void Tick(void) {
     } else GuardReset();
     UpdateTip();
 }
-static void OnMfp(int type, HRESULT hr) {
+static void OnStandby(int k, int type, HRESULT hr) {    // events of the pre-rolled standby player
+    if (!S[k].p) return;
+    if (FAILED(hr)) { if (!S[k].rdy) { CloseSlot(k, FALSE); sbFail = TRUE; } return; }
+    if (type == MFP_EVENT_TYPE_MEDIAITEM_SET) {
+        PROPVARIANT dv; dv.vt = VT_EMPTY; S[k].dur = 0;
+        if (SUCCEEDED(IMFPMediaPlayer_GetDuration(S[k].p, &MFP_POSITIONTYPE_100NS, &dv)) && dv.vt == VT_I8) S[k].dur = dv.hVal.QuadPart;
+        S[k].rdy = TRUE;
+        IMFPMediaPlayer_SetMute(S[k].p, TRUE);                           /* silent until it takes over */
+        IMFPMediaPlayer_SetRate(S[k].p, cfg.speed / 100.0f);
+        LayoutSlot(k);
+        IMFPMediaPlayer_Play(S[k].p);                                    /* pre-roll: decode + show the first frame, then wait */
+        IMFPMediaPlayer_Pause(S[k].p);
+        SetWindowPos(S[k].wnd, S[fr].wnd, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        IMFPMediaPlayer_UpdateVideo(S[k].p);
+    }
+}
+static void OnMfp(int slot, int gen, int type, HRESULT hr) {
+    if (slot < 0 || slot > 1 || (UINT8)gen != S[slot].gen) return;      // stale event of a closed player
+    if (slot != fr) { OnStandby(slot, type, hr); return; }
     if (!player) return;
     if (FAILED(hr) && type != MFP_EVENT_TYPE_PLAYBACK_ENDED) {
         if (!ready && cfg.rot) { CloseVideo(); RotateFailed(hr); StartVideo(FALSE); return; }
@@ -737,6 +821,7 @@ static void OnMfp(int type, HRESULT hr) {
     } else if (type == MFP_EVENT_TYPE_PLAYBACK_ENDED) {
         if (GetTickCount64() - gStart < 1500 || trans) return;
         if (cfg.plMode && plN > 1 && cfg.plInt == 0) { BeginSwitch(); return; }
+        if (S[1 - fr].p && S[1 - fr].rdy) { SwapToStandby(); return; }   // missed the swap point: take over now
         PROPVARIANT v; v.vt = VT_I8; v.hVal.QuadPart = 0;
         IMFPMediaPlayer_SetPosition(player, &MFP_POSITIONTYPE_100NS, &v);
         IMFPMediaPlayer_Play(player);
@@ -935,7 +1020,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (l == WM_RBUTTONUP || l == WM_CONTEXTMENU) ShowMenu();
         else if (l == WM_LBUTTONDBLCLK) ChooseVideo();
         return 0;
-    case WM_MFP: OnMfp((int)w, (HRESULT)l); return 0;
+    case WM_MFP: OnMfp((int)((w >> 16) & 0xff), (int)((w >> 24) & 0xff), (int)(w & 0xffff), (HRESULT)l); return 0;
     case WM_TIMER:
         if (w == 1) Tick(); else if (w == 3) AudioTick(); else if (w == 4) LoopTick(); else if (w == 5) TransTick();
         return 0;
@@ -1042,6 +1127,7 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cl, int sh) {
                               GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
     if (!hIcon) hIcon = LoadIconW(NULL, IDI_APPLICATION);
 
+    for (int k = 0; k < 2; k++) { S[k].cb.lpVtbl = &cbVtbl; S[k].cb.slot = k; }
     WNDCLASSW wc = {0};
     wc.lpfnWndProc = MainProc; wc.hInstance = hi; wc.lpszClassName = L"LiteWallMain"; wc.hIcon = hIcon;
     RegisterClassW(&wc);
